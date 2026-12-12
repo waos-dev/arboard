@@ -1,4 +1,4 @@
-//! Clipboard backend for WaOS, through `wasdk::clipboard`.
+//! Clipboard backend for WaOS, through `wasdk::clipboard` and `wasdk::data_transfer`.
 //!
 //! Plain text (`text/plain`) is carried for now; images, HTML and file lists
 //! are left out. Each read and write is checked against the user's clipboard
@@ -13,41 +13,36 @@ use std::{
 	path::{Path, PathBuf},
 };
 use wasdk::{
-	clipboard::{self, ClipboardError, Content, CopyOptions},
-	wit_stream,
+	clipboard::{self, CopyOptions},
+	data_transfer::{DataDraft, TransferError},
 };
 
 const PLAIN_TEXT: &str = "text/plain";
 
-pub(crate) struct Clipboard {
-	clipboard: clipboard::Clipboard,
-}
+pub(crate) struct Clipboard;
 
 impl Clipboard {
 	pub(crate) fn new() -> Result<Clipboard, Error> {
-		let clipboard = clipboard::get_clipboard().ok_or(Error::ClipboardNotSupported)?;
-		Ok(Clipboard { clipboard })
+		Ok(Clipboard)
 	}
 }
 
 pub(crate) struct Get<'clipboard> {
-	clipboard: &'clipboard Clipboard,
+	_clipboard: &'clipboard Clipboard,
 }
 
 impl<'clipboard> Get<'clipboard> {
 	pub(crate) fn new(clipboard: &'clipboard mut Clipboard) -> Self {
-		Self { clipboard }
+		Self { _clipboard: clipboard }
 	}
 
 	pub(crate) fn text(self) -> Result<String, Error> {
-		let item = self
-			.clipboard
-			.clipboard
-			.items()
-			.into_iter()
-			.find(|item| item.types().iter().any(|mime| mime == PLAIN_TEXT))
-			.ok_or(Error::ContentNotAvailable)?;
 		let bytes = wasdk::block_on(async move {
+			let item = clipboard::items()
+				.await
+				.into_iter()
+				.find(|item| item.types().iter().any(|mime| mime == PLAIN_TEXT))
+				.ok_or(Error::ContentNotAvailable)?;
 			let content = item.read(PLAIN_TEXT.to_owned()).await.map_err(read_error)?;
 			Ok(content.collect().await)
 		})?;
@@ -69,21 +64,21 @@ impl<'clipboard> Get<'clipboard> {
 }
 
 pub(crate) struct Set<'clipboard> {
-	clipboard: &'clipboard mut Clipboard,
+	_clipboard: &'clipboard mut Clipboard,
 }
 
 impl<'clipboard> Set<'clipboard> {
 	pub(crate) fn new(clipboard: &'clipboard mut Clipboard) -> Self {
-		Self { clipboard }
+		Self { _clipboard: clipboard }
 	}
 
 	pub(crate) fn text(self, data: Cow<'_, str>) -> Result<(), Error> {
-		let bytes = data.into_owned().into_bytes();
-		let clipboard = &self.clipboard.clipboard;
+		let bytes = data.as_bytes();
+		let draft = DataDraft::new();
+		draft.add_data(PLAIN_TEXT, bytes);
+		let options = CopyOptions::new();
 		wasdk::block_on(async move {
-			let items = vec![vec![(PLAIN_TEXT.to_owned(), Content::Data(stream_of(bytes)))]];
-			clipboard.write(items, CopyOptions::new()).await.map_err(write_error)?;
-			Ok(())
+			clipboard::write(vec![draft], &options).await.map_err(write_error)
 		})
 	}
 
@@ -102,45 +97,34 @@ impl<'clipboard> Set<'clipboard> {
 }
 
 pub(crate) struct Clear<'clipboard> {
-	clipboard: &'clipboard mut Clipboard,
+	_clipboard: &'clipboard mut Clipboard,
 }
 
 impl<'clipboard> Clear<'clipboard> {
 	pub(crate) fn new(clipboard: &'clipboard mut Clipboard) -> Self {
-		Self { clipboard }
+		Self { _clipboard: clipboard }
 	}
 
 	pub(crate) fn clear(self) -> Result<(), Error> {
-		let clipboard = &self.clipboard.clipboard;
-		wasdk::block_on(async move {
-			clipboard.write(Vec::new(), CopyOptions::new()).await.map_err(write_error)?;
-			Ok(())
-		})
+		let options = CopyOptions::new();
+		wasdk::block_on(async move { clipboard::write(Vec::new(), &options).await.map_err(write_error) })
 	}
 }
 
-fn stream_of(bytes: Vec<u8>) -> wasdk::StreamReader<u8> {
-	let (mut writer, reader) = wit_stream::new::<u8>();
-	wasdk::spawn(async move {
-		writer.write_all(bytes).await;
-	});
-	reader
-}
-
-fn read_error(error: ClipboardError) -> Error {
+fn read_error(error: TransferError) -> Error {
 	map_error(error, "the user has turned clipboard reading off for this app")
 }
 
-fn write_error(error: ClipboardError) -> Error {
+fn write_error(error: TransferError) -> Error {
 	map_error(error, "the user has turned clipboard writing off for this app")
 }
 
-fn map_error(error: ClipboardError, denied_message: &str) -> Error {
+fn map_error(error: TransferError, denied_message: &str) -> Error {
 	match error {
-		ClipboardError::Denied => Error::unknown(denied_message),
-		ClipboardError::Changed => Error::ClipboardOccupied,
-		ClipboardError::NotFound => Error::ContentNotAvailable,
-		ClipboardError::Unsupported => Error::ConversionFailure,
-		ClipboardError::Failed(description) => Error::Unknown { description },
+		TransferError::Denied => Error::unknown(denied_message),
+		TransferError::Changed => Error::ClipboardOccupied,
+		TransferError::NotFound => Error::ContentNotAvailable,
+		TransferError::Unsupported => Error::ConversionFailure,
+		TransferError::Failed(description) => Error::Unknown { description },
 	}
 }
